@@ -4,10 +4,10 @@ import re
 import urllib.parse
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import Response
 import httpx
 
-app = FastAPI(title="Render Locked Visual & Micro-Chunk Relay")
+app = FastAPI(title="Render Deep-Resolver & Micro-Chunk Relay")
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,33 +29,89 @@ RELAY_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+BINARY_EXTS = (".apk", ".xapk", ".apks", ".zip", ".7z", ".rar", ".obb", ".iso")
 
-def extract_single_app_link(html: str, base_url: str) -> tuple[str | None, list[str]]:
-    candidates: list[str] = []
 
-    def add_candidate(raw_url: str):
-        cleaned = raw_url.replace("&amp;", "&").replace("\\/", "/").strip().strip("\"'")
-        if not cleaned or cleaned.startswith(("javascript:", "mailto:", "#")):
-            return
-        full = urllib.parse.urljoin(base_url, cleaned)
-        if "mediafire.com/file/" in full.lower() and "download" not in full.lower():
-            return
-        if full not in candidates:
-            candidates.append(full)
+def clean_label(text: str, fallback_url: str) -> str:
+    cleaned = re.sub(r"<[^>]+>", "", text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned and len(cleaned) <= 80:
+        return cleaned
+    parsed = urllib.parse.urlparse(fallback_url)
+    last_seg = urllib.parse.unquote(parsed.path.split("/")[-1] or "")
+    return last_seg or parsed.netloc or "App / Game"
 
-    for m in re.findall(r"https?://download\d*\.mediafire\.com/[^\s\"'<>\\]+", html, flags=re.IGNORECASE):
-        add_candidate(m)
 
-    for m in re.findall(r"""id=["']downloadButton["'][^>]*href=["']([^"']+)["']""", html, flags=re.IGNORECASE):
-        add_candidate(m)
+def is_direct_binary_url(url: str) -> bool:
+    low = url.lower()
+    if "download.mediafire.com" in low or re.search(r"https?://download\d*\.mediafire\.com/", low):
+        return True
+    parsed_path = urllib.parse.urlparse(low).path
+    return any(parsed_path.endswith(ext) for ext in BINARY_EXTS)
+
+
+def extract_final_download_from_html(html: str, base_url: str) -> str | None:
+    """Hinahanap ang final direct download link sa loob ng intermediate download page"""
+    # 1. MediaFire direct links
+    mf = re.findall(r"https?://download\d*\.mediafire\.com/[^\s\"'<>\\]+", html, flags=re.IGNORECASE)
+    if mf:
+        return mf[0].replace("&amp;", "&").strip()
+
+    # 2. Download button id o direct binary links sa href/src/data-url
+    btn_match = re.findall(
+        r"""id=["']downloadButton["'][^>]*href=["']([^"']+)["']""",
+        html,
+        flags=re.IGNORECASE,
+    )
+    for b in btn_match:
+        full_b = urllib.parse.urljoin(base_url, b.replace("&amp;", "&").strip())
+        if not full_b.startswith(("javascript:", "mailto:", "#")):
+            return full_b
 
     for attr_val in re.findall(r"""(?:href|src|data-url|data-href)=["']([^"']+)["']""", html, flags=re.IGNORECASE):
-        low = attr_val.lower()
-        if any(ext in low for ext in [".apk", ".xapk", ".zip", ".7z", ".obb", "download.mediafire.com"]):
-            add_candidate(attr_val)
+        cleaned = attr_val.replace("&amp;", "&").replace("\\/", "/").strip()
+        if not cleaned or cleaned.startswith(("javascript:", "mailto:", "#")):
+            continue
+        full = urllib.parse.urljoin(base_url, cleaned)
+        if is_direct_binary_url(full):
+            return full
 
-    primary = candidates[0] if candidates else None
-    return primary, candidates
+    return None
+
+
+def scan_apps_from_html(html: str, base_url: str) -> list[dict]:
+    items: list[dict] = []
+    seen_urls: set[str] = set()
+
+    for href, inner in re.findall(
+        r"""<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>""",
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        raw_href = href.replace("&amp;", "&").strip()
+        if not raw_href or raw_href.startswith(("javascript:", "mailto:", "#")):
+            continue
+        full_u = urllib.parse.urljoin(base_url, raw_href)
+        low_u = full_u.lower()
+        low_txt = re.sub(r"<[^>]+>", " ", inner or "").lower()
+
+        is_candidate = any(
+            k in low_u or k in low_txt
+            for k in [".apk", ".xapk", ".zip", ".7z", ".obb", "/download", "download", "mod", "game", "apk"]
+        )
+        if not is_candidate:
+            continue
+
+        if full_u not in seen_urls:
+            seen_urls.add(full_u)
+            kind = "GAME" if ("game" in low_u or "game" in low_txt or ".obb" in low_u or ".xapk" in low_u) else "APP"
+            items.append({
+                "name": clean_label(inner, full_u),
+                "url": full_u,
+                "kind": kind,
+            })
+
+    return items[:24]
 
 
 async def inspect_remote_file(client: httpx.AsyncClient, url: str) -> tuple[int, bool, str, str]:
@@ -103,17 +159,17 @@ async def inspect_remote_file(client: httpx.AsyncClient, url: str) -> tuple[int,
 async def health_check():
     return {
         "status": "online",
-        "service": "Render Locked Visual & Micro-Chunk Relay",
+        "service": "Render Deep-Resolver & Micro-Chunk Relay",
         "default_chunk_bytes": DEFAULT_CHUNK_SIZE,
     }
 
 
-@app.get("/resolve")
-async def resolve_link(url: str):
+@app.get("/scan-apps")
+async def scan_apps(url: str):
     if not url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=45.0) as client:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=50.0) as client:
         try:
             resp = await client.get(url, headers=RELAY_HEADERS)
             final_url = str(resp.url)
@@ -122,128 +178,71 @@ async def resolve_link(url: str):
             if "text/html" in ctype or resp.text.lstrip().startswith(("<!DOCTYPE", "<html", "<HTML")):
                 html = resp.text
                 title_match = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
-                page_title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else "App Page"
-                direct_link, candidates = extract_single_app_link(html, final_url)
-
-                file_info = None
-                if direct_link:
-                    try:
-                        sz, rng, fname, _ = await inspect_remote_file(client, direct_link)
-                        file_info = {
-                            "filename": fname,
-                            "total_size": sz,
-                            "supports_range": rng,
-                        }
-                    except Exception:
-                        file_info = None
-
+                page_title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else "Scanned Page"
+                scanned = scan_apps_from_html(html, final_url)
                 return {
-                    "kind": "html_app_page",
+                    "kind": "html_list",
                     "resolved_url": final_url,
                     "page_title": page_title,
-                    "direct_download_url": direct_link,
-                    "file_info": file_info,
-                    "candidates_count": len(candidates),
+                    "apps": scanned,
                 }
 
             total_size, supports_range, filename, _ = await inspect_remote_file(client, final_url)
             return {
-                "kind": "direct_file",
+                "kind": "single_direct",
                 "resolved_url": final_url,
-                "filename": filename,
-                "total_size": total_size,
-                "supports_range": supports_range,
-                "direct_download_url": final_url,
-                "file_info": {
-                    "filename": filename,
-                    "total_size": total_size,
-                    "supports_range": supports_range,
-                },
+                "page_title": filename,
+                "apps": [
+                    {
+                        "name": filename,
+                        "url": final_url,
+                        "kind": "DIRECT FILE",
+                        "size_bytes": total_size,
+                        "supports_range": supports_range,
+                    }
+                ],
             }
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Server failed to inspect link: {exc}")
+            raise HTTPException(status_code=400, detail=f"Server failed to browse/scan link: {exc}")
 
 
-@app.get("/server-view", response_class=HTMLResponse)
-async def server_view(url: str):
+@app.get("/bypass-download")
+async def bypass_download(url: str):
+    """Sinusundan ang intermediate download page sa server at kinukuha ang final direct binary URL"""
     if not url.startswith(("http://", "https://")):
-        return HTMLResponse("<h3>Invalid URL</h3>", status_code=400)
+        raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=45.0) as client:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=50.0) as client:
         try:
-            resp = await client.get(url, headers=RELAY_HEADERS)
-            final_url = str(resp.url)
-            ctype = resp.headers.get("content-type", "").lower()
+            current_url = url
+            for _ in range(3):
+                resp = await client.get(current_url, headers=RELAY_HEADERS)
+                final_url = str(resp.url)
+                ctype = resp.headers.get("content-type", "").lower()
 
-            if "text/html" not in ctype and not resp.text.lstrip().startswith(("<!DOCTYPE", "<html", "<HTML")):
-                return HTMLResponse(
-                    f"""
-                    <body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:12px;">
-                      <div><strong>Locked Render Signal Target</strong></div>
-                      <div style="font-size:12px;color:#22c55e;word-break:break-all;margin-top:6px;">{final_url}</div>
-                    </body>
-                    """
-                )
+                # Kung direct file na ang inabot ng server
+                if "text/html" not in ctype and not resp.text.lstrip().startswith(("<!DOCTYPE", "<html", "<HTML")):
+                    return {
+                        "final_url": final_url,
+                        "is_direct_file": True,
+                    }
 
-            html = resp.text
-            direct_link, _ = extract_single_app_link(html, final_url)
-            base_tag = f'<base href="{urllib.parse.quote(final_url, safe=":/?=&%#")}" />'
+                extracted = extract_final_download_from_html(resp.text, final_url)
+                if not extracted:
+                    break
+                if is_direct_binary_url(extracted):
+                    return {
+                        "final_url": extracted,
+                        "is_direct_file": True,
+                    }
+                current_url = extracted
 
-            lock_script = """
-            <script>
-              document.addEventListener("click", function(e) {
-                const targetEl = e.target.closest("a, button, input[type='button'], input[type='submit'], [data-url], [data-href], [href]");
-                if (!targetEl) return;
-                const picked =
-                  targetEl.getAttribute("href") ||
-                  targetEl.href ||
-                  targetEl.getAttribute("data-url") ||
-                  targetEl.getAttribute("data-href") ||
-                  "";
-                if (picked && !picked.startsWith("javascript:") && !picked.startsWith("#")) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  window.parent.postMessage({ type: "RENDER_LOCKED_ACTION", url: picked }, "*");
-                }
-              }, true);
-
-              document.addEventListener("submit", function(e) {
-                e.preventDefault();
-                e.stopPropagation();
-                const form = e.target;
-                const actionUrl = form.getAttribute("action") || window.location.href;
-                window.parent.postMessage({ type: "RENDER_LOCKED_ACTION", url: actionUrl }, "*");
-              }, true);
-            </script>
-            """
-            if "<head>" in html.lower():
-                html = re.sub(r"<head[^>]*>", lambda m: m.group(0) + base_tag, html, count=1, flags=re.IGNORECASE)
-            else:
-                html = base_tag + html
-
-            if "</body>" in html.lower():
-                html = re.sub(r"</body>", lock_script + "</body>", html, count=1, flags=re.IGNORECASE)
-            else:
-                html = html + lock_script
-
-            banner = f"""
-            <div style="background:#1e293b;color:#f8fafc;padding:8px 10px;font-family:sans-serif;font-size:12px;border-bottom:1px solid #334155;">
-              <div><strong>Render Server Locked View:</strong> {final_url}</div>
-              <div style="margin-top:4px;color:#22c55e;word-break:break-all;">
-                <strong>Detected Single App Link:</strong> {direct_link or "Tap any button/link inside view (routed via Render)"}
-              </div>
-            </div>
-            """
-            return HTMLResponse(banner + html)
+            return {
+                "final_url": current_url,
+                "is_direct_file": is_direct_binary_url(current_url),
+            }
         except Exception as exc:
-            return HTMLResponse(
-                f"""
-                <body style="font-family:sans-serif;background:#0f172a;color:#fca5a5;padding:12px;">
-                  <div><strong>Render View Error:</strong> {exc}</div>
-                </body>
-                """,
-                status_code=200,
-            )
+            raise HTTPException(status_code=400, detail=f"Failed to resolve final download URL: {exc}")
 
 
 @app.get("/manifest")
@@ -263,7 +262,7 @@ async def get_manifest(
         if total_size <= 0:
             raise HTTPException(
                 status_code=400,
-                detail="Source URL is still a webpage or did not expose byte size. Tap the actual file/download link in Render View.",
+                detail="Could not read file size from source URL.",
             )
 
         total_chunks = math.ceil(total_size / chunk_size)
@@ -323,5 +322,5 @@ async def fetch_single_chunk(
                 "Content-Length": str(len(data)),
                 "Cache-Control": "no-store",
             },
-    )
-                    
+)
+                             
